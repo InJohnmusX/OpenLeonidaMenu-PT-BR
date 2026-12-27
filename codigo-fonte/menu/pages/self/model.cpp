@@ -1,0 +1,481 @@
+#include "self/model.hpp"
+
+#include "common/people.hpp"
+#include "self/body_shape.hpp"
+#include "self/body_sliders.hpp"
+#include "self/outfits.hpp"
+#include "self/self.hpp"
+#include "self/wardrobe.hpp"
+#include "weapon/carried.hpp"
+#include "weapon/weapon.hpp"
+
+using namespace ol;
+
+namespace {
+
+/* The body of an animal does not fit the player. */
+constexpr int32_t modelGroups = peopleGroup::firstAnimals;
+
+bool keepWeapons;
+bool keepAfterDeath;
+bool keepForGood;
+
+/* The settings keep a model as the two halves of its hash. */
+uint64_t modelAt(List<const uint32_t> numbers, int32_t place) {
+    return (static_cast<uint64_t>(numbers[place * 2]) << 32U) | numbers[(place * 2) + 1];
+}
+
+void putModel(List<uint32_t> numbers, int32_t place, uint64_t model) {
+    numbers[place * 2] = static_cast<uint32_t>(model >> 32U);
+    numbers[(place * 2) + 1] = static_cast<uint32_t>(model);
+}
+
+/* --- Weapons --------------------------------------------------------------------------------- */
+
+/* Gives back what a new body does not have any more. */
+class WeaponKeeper {
+  public:
+    void remember() {
+        weapons_ = playerLoadout();
+        changedAt_ = frameNumber();
+    }
+
+    void update() {
+        constexpr uint32_t settleFrames = 60;
+        if (weapons_.isEmpty() || frameNumber() - changedAt_ < settleFrames) {
+            return;
+        }
+        giveMissingWeapons(weapons_);
+        weapons_.clear();
+    }
+
+    void forget() { weapons_.clear(); }
+
+  private:
+    Loadout weapons_;
+    uint32_t changedAt_ = 0;
+};
+
+WeaponKeeper weaponKeeper;
+
+/* --- Changes --------------------------------------------------------------------------------- */
+
+Outfit loading; /* empty when nothing loads */
+uint32_t loadStart;
+uint64_t ownModel; /* before the first change */
+
+struct Look {
+    uint64_t model = 0;
+    uint32_t variant = 0;
+};
+
+Look wanted; /* what loads */
+Look worn;   /* the last change, for wearing it again after a death */
+
+/* Who each character plays as for good, or 0 as themselves. */
+namespace chosen {
+
+uint32_t models[characterCount * 2];
+uint32_t variants[characterCount];
+
+void put(int32_t character, const Look &look) {
+    if (character != noCharacter) {
+        const List<uint32_t> all = variants;
+        putModel(models, character, look.model);
+        all[character] = look.variant;
+    }
+}
+
+Look at(int32_t character) {
+    const List<const uint32_t> all = variants;
+    return character == noCharacter ? Look() : Look{.model = modelAt(models, character), .variant = all[character]};
+}
+
+void clear() {
+    for (int32_t character = 0; character < characterCount; character++) {
+        put(character, {});
+    }
+}
+
+} // namespace chosen
+
+uint32_t changedAt; /* the last change by this page, or 0 */
+
+/* Whether the player's own clothes go on again once their own body is back. */
+bool isReturning;
+Task dressing;
+
+/* The game goes on calling the player by their own model in most other bodies. */
+uint64_t visibleModel() {
+    const uint64_t model = Player::current().model();
+    return worn.model != 0 && model == ownModel ? worn.model : model;
+}
+
+/* Whoever is in neither of the two known bodies is the other character, in their own. */
+void noticeCharacter() {
+    const uint64_t model = Player::current().model();
+    if (worn.model == 0 || (model != ownModel && model != worn.model)) {
+        ownModel = model;
+        worn = {};
+    }
+}
+
+/* Returns false when it cannot start now. */
+bool wear(uint64_t model, uint32_t variant) {
+    if (loading) {
+        showHelp("Espere o último carregar.");
+        return false;
+    }
+    wanted = {.model = model, .variant = variant};
+    isReturning = false;
+    noticeCharacter();
+    loading = Outfit::startLoading(model, variant);
+    loadStart = frameNumber();
+    if (!loading) {
+        showHelp("O jogo não tem este.");
+        return false;
+    }
+    return true;
+}
+
+void wearLoaded() {
+    constexpr uint32_t mostLoadFrames = 300;
+    if (!loading) {
+        return;
+    }
+    if (loading.isLoaded()) {
+        const bool isNewBody = wanted.model != visibleModel();
+        if (keepWeapons) {
+            weaponKeeper.remember();
+        }
+        if (isNewBody && visibleModel() == ownModel) {
+            rememberClothes();
+        }
+        Player::current().wear(loading);
+        allowNewOutfit();
+        worn = isReturning ? Look() : wanted;
+        changedAt = frameNumber();
+        dressing.cancel();
+        if (isReturning) {
+            chosen::put(characterOf(ownModel), {});
+            dressing = Scheduler::later({.frames = 31}, wearRememberedClothes);
+        }
+    } else if (frameNumber() - loadStart < mostLoadFrames) {
+        return;
+    } else {
+        showHelp("Não carregou. Tente de novo.");
+    }
+    loading.release();
+    loading = {};
+}
+
+void restore() {
+    noticeCharacter();
+    if (worn.model == 0) {
+        chosen::put(playerCharacter(), {});
+        showHelp("Você é o seu próprio personagem.");
+    } else if (wear(ownModel, 0)) {
+        isReturning = worn.model != ownModel;
+    }
+}
+
+/* The game leaves the player in the other body, but may change how it looks. */
+void returnAfterDeath() {
+    constexpr uint32_t settleFrames = 120;
+    static bool hasDied;
+    static uint32_t backAt;
+    const Player player = Player::current();
+    if (worn.model == 0 || !player) {
+        hasDied = false;
+        return;
+    }
+    if (!player.isAlive()) {
+        hasDied = true;
+        backAt = frameNumber();
+    } else if (hasDied && frameNumber() - backAt > settleFrames && !loading) {
+        hasDied = false;
+        if (!keepAfterDeath && !keepForGood) {
+            if (worn.model != ownModel) {
+                restore();
+            }
+        } else if (player.model() != worn.model) {
+            wear(worn.model, worn.variant);
+        }
+    }
+}
+
+/* Puts the chosen model on again when the game makes the player anew, such as for a save or the other character. */
+class ModelKeeper {
+  public:
+    void update() {
+        const Player player = Player::current();
+        noticeBody(player);
+        if (!keepForGood) {
+            chosen::clear();
+            isWaiting_ = false;
+            return;
+        }
+        if (worn.model != 0 && !isNew_) {
+            chosen::put(characterOf(ownModel), worn.model == ownModel ? Look() : worn);
+        }
+        if (!isWaiting_) {
+            return;
+        }
+        if (loading || !player || !player.isAlive() || player.vehicle()) {
+            waitStart_ = frameNumber();
+        } else if (frameNumber() - waitStart_ > settleFrames) {
+            isWaiting_ = false;
+            wearChosen();
+        }
+    }
+
+    void reset() { *this = {}; }
+
+  private:
+    static constexpr uint32_t settleFrames = 300;
+
+    struct Body {
+        Handle handle;
+        uintptr_t object = 0;
+
+        friend bool operator==(const Body &a, const Body &b) = default;
+    };
+
+    /* A change by this page may give the player a new body as well, which has the right model already.
+     * And somebody whom they took over keeps their looks. */
+    void noticeBody(const Player &player) {
+        constexpr uint32_t ownChangeFrames = 120;
+        const Body now = {.handle = player.handle(), .object = player.object()};
+        const bool isOwnChange = changedAt != 0 && frameNumber() - changedAt < ownChangeFrames;
+        if (isOwnChange || isInAnotherBody()) {
+            isNew_ = false;
+            isWaiting_ = false;
+        } else if (now != body_) {
+            isNew_ = true;
+            isWaiting_ = true;
+            waitStart_ = frameNumber();
+        }
+        body_ = now;
+    }
+
+    static void wearChosen() {
+        const Look look = chosen::at(playerCharacter());
+        if (look.model != 0) {
+            worn = {};
+            wear(look.model, look.variant);
+        }
+    }
+
+    Body body_;
+    bool isNew_ = false; /* the game made it, and nobody changed it since */
+    bool isWaiting_ = false;
+    uint32_t waitStart_ = 0;
+};
+
+ModelKeeper modelKeeper;
+
+void frame() {
+    wearLoaded();
+    weaponKeeper.update();
+    returnAfterDeath();
+    modelKeeper.update();
+}
+
+void reset() {
+    loading = {};
+    ownModel = 0;
+    worn = {};
+    changedAt = 0;
+    weaponKeeper.forget();
+    modelKeeper.reset();
+}
+
+void chooseRandom() {
+    wear(randomModel(peopleGroups[randomBelow(modelGroups)]), 0);
+}
+
+/* --- Model Changer --------------------------------------------------------------------------- */
+
+extern Page modelsPage;
+
+void openModels(const Page & /*page*/) {
+    static Catalog models;
+    models = {
+        .groups = {peopleGroups.begin(), modelGroups},
+        .choose = [](const CatalogEntry &entry) { wear(entry.id, 0); },
+    };
+    models.open(modelsPage);
+}
+
+Page modelsPage = {.title = "Trocar modelo", .opened = openModels};
+
+/* --- Favourites ------------------------------------------------------------------------------ */
+
+/* Models in the settings. The free places are at the end. */
+namespace favourites {
+
+constexpr int32_t most = 24;
+
+uint32_t numbers[most * 2];
+
+uint64_t at(int32_t place) {
+    return modelAt(numbers, place);
+}
+
+void put(int32_t place, uint64_t model) {
+    putModel(numbers, place, model);
+}
+
+int32_t size() {
+    int32_t used = 0;
+    while (used < most && at(used) != 0) {
+        used++;
+    }
+    return used;
+}
+
+/* The place of a model, or the size when it is not there. */
+int32_t find(uint64_t model) {
+    int32_t place = 0;
+    while (place < size() && at(place) != model) {
+        place++;
+    }
+    return place;
+}
+
+/* Returns false when it is full. */
+bool add(uint64_t model) {
+    const int32_t place = size();
+    if (place == most) {
+        return false;
+    }
+    put(place, model);
+    return true;
+}
+
+void remove(int32_t place) {
+    const int32_t last = size() - 1;
+    for (int32_t i = place; i < last; i++) {
+        put(i, at(i + 1));
+    }
+    put(last, 0);
+}
+
+} // namespace favourites
+
+const char *nameOfModel(uint64_t model) {
+    for (const CatalogGroup &group : peopleGroups) {
+        for (const CatalogEntry &entry : group.entries) {
+            if (entry.id == model) {
+                return entry.name;
+            }
+        }
+    }
+    return "Sem nome";
+}
+
+void changeFavourite() {
+    const uint64_t model = visibleModel();
+    const int32_t place = favourites::find(model);
+    if (place < favourites::size()) {
+        favourites::remove(place);
+        showHelp("Não é mais favorita.");
+    } else {
+        showHelp(favourites::add(model) ? "Agora é favorita." : "Não há espaço para mais favoritas.");
+    }
+}
+
+extern Page favouritesPage;
+
+void openFavourites(const Page & /*page*/) {
+    static CatalogEntry entries[favourites::most];
+    static CatalogGroup group;
+    static Catalog catalog;
+    const int32_t size = favourites::size();
+    for (int32_t i = 0; i < size; i++) {
+        entries[i] = {.name = nameOfModel(favourites::at(i)), .id = favourites::at(i)};
+    }
+    group.entries = {entries, size};
+    catalog = {
+        .groups = {&group, 1},
+        .choose = [](const CatalogEntry &entry) { wear(entry.id, 0); },
+    };
+    catalog.openGroup(favouritesPage, 0);
+    if (size == 0) {
+        showHelp("Você ainda não tem modelos favoritos.");
+    }
+}
+
+Page favouritesPage = {.title = "Modelos favoritos", .opened = openFavourites};
+
+/* --- Game Ready Outfits ---------------------------------------------------------------------- */
+
+extern Page outfitsPage;
+
+uint64_t dressedModel;
+
+/* The ones that the player's model has. */
+void openOutfits(const Page & /*page*/) {
+    static CatalogEntry variants[Catalog::mostEntries];
+    static CatalogGroup group;
+    static Catalog outfits;
+    int32_t size = 0;
+    dressedModel = visibleModel();
+    for (const OutfitName &outfit : outfitNames) {
+        if (size < count(variants) && Outfit::exists(dressedModel, outfit.variant)) {
+            variants[size++] = {.name = outfit.name, .id = outfit.variant};
+        }
+    }
+    group.entries = {variants, size};
+    outfits = {
+        .groups = {&group, 1},
+        .choose = [](const CatalogEntry &entry) { wear(dressedModel, static_cast<uint32_t>(entry.id)); },
+    };
+    outfits.openGroup(outfitsPage, 0);
+}
+
+Page outfitsPage = {.title = "Roupas prontas do jogo", .opened = openOutfits};
+
+/* --- The page -------------------------------------------------------------------------------- */
+
+const Setting settings[] = {
+    {"favourite_models", favourites::numbers}, {"keep_weapons", keepWeapons, true},
+    {"keep_model", keepAfterDeath, false},     {"keep_model_for_good", keepForGood, false},
+    {"chosen_models", chosen::models},         {"chosen_variants", chosen::variants},
+};
+
+constexpr const OffsetId *modelNeeds = needs<outfitNeeds>;
+
+constexpr Item items[] = {
+    Submenu("Menu do guarda-roupa", wardrobePage).icon(icons::people),
+    Submenu("Roupas prontas do jogo", outfitsPage)
+        .needs(modelNeeds)
+        .about("Roupas completas que o jogo tem para o seu modelo"),
+    Action("Restaurar minha roupa", [] { wear(visibleModel(), 0); })
+        .needs(modelNeeds)
+        .about("Coloca a primeira roupa do seu modelo"),
+    Submenu("Forma do corpo", bodyShapePage),
+    Section("Personagem"),
+    Submenu("Trocar modelo", modelsPage).needs(modelNeeds).about("Jogue como outras pessoas do jogo"),
+    Submenu("Modelos favoritos", favouritesPage).needs(modelNeeds),
+    Action("Pôr ou tirar meu modelo das favoritas", changeFavourite),
+    Action("Modelo aleatório", chooseRandom).needs(modelNeeds),
+    Action("Voltar ao meu personagem", restore)
+        .needs(modelNeeds)
+        .about("Também devolve as roupas que você usava antes da troca"),
+    Toggle("Manter minhas armas no novo corpo", keepWeapons)
+        .needs(needs<carriedNeeds, Inventory::weaponNeeds>)
+        .about("Devolve as armas que o novo modelo não tem"),
+    Toggle("Manter meu modelo após morrer", keepAfterDeath)
+        .needs(needs<outfitNeeds, natives::entityHealth>)
+        .about("Desligado, você volta ao seu personagem depois de morrer"),
+    Toggle("Sempre jogar com o modelo escolhido", keepForGood)
+        .needs(needs<outfitNeeds, natives::entityHealth, addresses::entityObject>)
+        .about("Também volta ao carregar um save; cada personagem tem o seu"),
+};
+
+} // namespace
+
+const Feature modelFeature = {.settings = settings, .init = reset, .frame = frame};
+
+const Page modelPage = {.title = "Menu de modelo do jogador", .items = items};

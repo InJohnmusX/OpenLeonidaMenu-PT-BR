@@ -1,0 +1,218 @@
+#include "common/picture_change.hpp"
+#include "world/snow.hpp"
+#include "world/weather_table.hpp"
+#include "world/world.hpp"
+
+using namespace ol;
+
+namespace {
+
+bool hold = true;
+
+constexpr int32_t unknown = -1; /* the menu may have been loaded before */
+
+void setWeather(Weather weather) {
+    World::setWeather(weather, hold);
+    showHelp("O clima está mudando. Isso demora um pouco.");
+}
+
+template <Weather weather> constexpr Item pick(const char *label) {
+    return Action(label, [] { setWeather(weather); }).needs(needs<World::weatherNeeds>);
+}
+
+/* --- Wet ground ------------------------------------------------------------------------------ */
+
+int32_t ground;
+
+constexpr const char *groundNames[] = {"Natural", "Seco", "Úmido", "Molhado", "Encharcado", nullptr};
+constexpr float wetness[] = {0.0F, 0.0F, 0.3F, 0.65F, 1.0F}; /* the first is not used */
+static_assert(count(groundNames) == count(wetness) + 1, "one name for each wetness");
+
+int32_t appliedGround;
+
+constexpr const OffsetId *groundNeeds =
+    needs<menu::natives::wetnessSet, menu::natives::wetnessClear, menu::natives::puddlesSet,
+          menu::natives::puddlesClear, menu::addresses::puddles, menu::addresses::puddlesWish,
+          menu::addresses::shownWetness>;
+
+/* What it was before, or less than 0 when that is not known. */
+constexpr float unknownWetness = -1.0F;
+float naturalWetness = unknownWetness;
+
+/* The game stops working out how wet things look while the puddles are set, so that is up to us. */
+void setGround(float wet) {
+    if (memory::read<float>(menu::addresses::puddlesWish.get()) < 0.0F) {
+        naturalWetness = memory::read<float>(menu::addresses::shownWetness.get());
+    }
+    menu::natives::wetnessSet.call(wet);
+    menu::natives::puddlesSet.call(wet);
+    memory::write<float>(menu::addresses::shownWetness.get(), wet);
+}
+
+/* It dries slowly by itself, so the old value goes back at once. */
+void freeGround() {
+    menu::natives::wetnessClear.call();
+    menu::natives::puddlesClear.call();
+    if (naturalWetness >= 0.0F) {
+        memory::write<float>(menu::addresses::puddles.get(), naturalWetness);
+        memory::write<float>(menu::addresses::shownWetness.get(), naturalWetness);
+        naturalWetness = unknownWetness;
+    }
+}
+
+/* The game leaves it alone once it is set, but a mission may change it. */
+void keepGround() {
+    constexpr uint32_t applyFrames = 60;
+    const bool isTime = ground != 0 && frameNumber() % applyFrames == 0;
+    if ((ground == appliedGround && !isTime) || !areKnown(groundNeeds)) {
+        return;
+    }
+    if (ground == 0) {
+        freeGround();
+    } else {
+        setGround(wetness[ground]);
+    }
+    appliedGround = ground;
+}
+
+/* --- Wind ------------------------------------------------------------------------------------ */
+
+int32_t wind;
+
+constexpr const char *windNames[] = {"Natural", "Calmo", "Brisa", "Ventando", "Ventania", "Tempestade", "Furacão", nullptr};
+
+struct Wind {
+    float speed; /* meters per second; less than 0 for that of the weather */
+    uint32_t name;
+};
+
+constexpr Wind winds[] = {
+    {.speed = -1.0F, .name = 0},
+    {.speed = -1.0F, .name = textKeyOf("w_mod_wind_verylight")},
+    {.speed = 6.0F, .name = textKeyOf("w_mod_wind_light")},
+    {.speed = 14.0F, .name = textKeyOf("w_mod_wind_mid")},
+    {.speed = 24.0F, .name = textKeyOf("w_mod_wind_strong")},
+    {.speed = 40.0F, .name = textKeyOf("w_mod_wind_storm")},
+    {.speed = 60.0F, .name = textKeyOf("w_mod_wind_hurricane")},
+};
+static_assert(count(windNames) == count(winds) + 1, "one name for each");
+
+int32_t appliedWind;
+
+/* The wind of the weather still counts when it is stronger. */
+void keepWind() {
+    constexpr uint32_t applyFrames = 60;
+    const bool isTime = wind != 0 && frameNumber() % applyFrames == 0;
+    if ((wind != appliedWind || isTime) && menu::natives::windSet.isKnown()) {
+        menu::natives::windSet.call(winds[wind].speed);
+        appliedWind = wind;
+    }
+}
+
+/* --- Clouds ---------------------------------------------------------------------------------- */
+
+int32_t clouds;
+
+constexpr const char *cloudNames[] = {
+    "Natural",   "Nenhum",  "Poucas",         "Espalhadas",      "Camada fina", "Camada grossa",
+    "Furacão", "Misturadas", "Misturadas e densas", "Tempestade tropical", nullptr,
+};
+constexpr uint32_t cloudSets[] = {
+    0,
+    textKeyOf("cloudscape_cloudless"),
+    textKeyOf("cloudscape_clear"),
+    textKeyOf("cloudscape_scattered_clouds"),
+    textKeyOf("cloudscape_thinlayer"),
+    textKeyOf("cloudscape_thicklayer"),
+    textKeyOf("cloudscape_hurricane"),
+    textKeyOf("cloudscape_mixed"),
+    textKeyOf("cloudscape_mixed_heavy"),
+    textKeyOf("cloudscape_tropical_storm"),
+};
+static_assert(count(cloudNames) == count(cloudSets) + 1, "one name for each");
+
+/* --- Fog and haze ---------------------------------------------------------------------------- */
+
+int32_t fog;
+
+constexpr const char *fogNames[] = {
+    "Desligado", "Neblina densa", "Neblina do mar", "Névoa", "Névoa seca", "Névoa seca forte", "Poeira", "Poluição", "Escuridão total", nullptr,
+};
+
+ShownChange fogChanges[] = {
+    ShownChange(0x97f0ee9f), ShownChange(0x4d71a6c0), ShownChange(0xddc4eb33), ShownChange(0x40e2b349),
+    ShownChange(0x5593fa80), ShownChange(0xacf74fc1), ShownChange(0x21b4a78a), ShownChange(0xb0ff784c),
+};
+static_assert(count(fogNames) == count(fogChanges) + 2, "one name for each, and Off");
+
+void keepFog() {
+    if (!areKnown(needs<shownChangeNeeds>)) {
+        return;
+    }
+    for (int32_t i = 0; i < count(fogChanges); i++) {
+        fogChanges[i].update(fog == i + 1);
+    }
+}
+
+/* --- The page -------------------------------------------------------------------------------- */
+
+constexpr Setting settings[] = {
+    {"wet_ground", ground, groundNames, 0},
+    {"wind", wind, windNames, 0},
+    {"clouds", clouds, cloudNames, 0},
+    {"fog", fog, fogNames, 0},
+};
+
+constexpr Item items[] = {
+    Action("Clima natural", World::resetWeather)
+        .needs(needs<World::weatherNeeds>)
+        .about("O jogo volta a escolher o clima"),
+    Toggle("Manter o clima escolhido", hold).about("O clima que você escolhe fica; senão o jogo muda depois"),
+    Choice("Chão", ground, groundNames).needs(groundNeeds).about("O quanto as ruas estão molhadas"),
+    Toggle("Neve no chão", snowyGround).needs(needs<snowyGroundNeeds>),
+    Choice("Neve caindo", snowfall, snowfallNames).needs(needs<snowfallNeeds>),
+    Choice("Vento", wind, windNames)
+        .needs(needs<menu::natives::windSet>)
+        .about("Um vento forte do próprio clima continua"),
+    Choice("Nuvens", clouds, cloudNames).needs(needs<weatherTable::offsets>),
+    Choice("Neblina e névoa", fog, fogNames).needs(needs<shownChangeNeeds>),
+    Section("Clima"),
+    pick<Weather::Sunny>("Ensolarado"),
+    pick<Weather::Clear>("Limpo"),
+    pick<Weather::Clouds>("Nuvens"),
+    pick<Weather::Overcast>("Nublado"),
+    pick<Weather::DarkOvercast>("Nublado escuro"),
+    pick<Weather::Misty>("Enevoado"),
+    pick<Weather::Fog>("Neblina"),
+    pick<Weather::Drizzle>("Garoa"),
+    pick<Weather::Shower>("Pancada de chuva"),
+    pick<Weather::Rain>("Chuva"),
+    pick<Weather::Thunder>("Trovão"),
+    pick<Weather::Thunderstorm>("Tempestade com trovões"),
+    pick<Weather::Hurricane>("Furacão"),
+    pick<Weather::Sandstorm>("Tempestade de areia"),
+};
+
+} // namespace
+
+const Feature weatherFeature = {
+    .settings = settings,
+    .init =
+        [] {
+            appliedGround = appliedWind = unknown;
+            naturalWetness = unknownWetness;
+            weatherTable::reset();
+            for (ShownChange &each : fogChanges) {
+                each.reset();
+            }
+        },
+    .frame =
+        [] {
+            keepGround();
+            keepWind();
+            keepFog();
+            weatherTable::keep({.clouds = cloudSets[clouds], .wind = winds[wind].name});
+        },
+};
+
+const Page weatherPage = {.title = "Menu do clima", .items = items};

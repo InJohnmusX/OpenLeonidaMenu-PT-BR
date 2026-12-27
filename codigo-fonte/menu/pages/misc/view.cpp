@@ -1,0 +1,183 @@
+#include "common/fixed_list.hpp"
+#include "common/picture_change.hpp"
+#include "misc/misc.hpp"
+#include "misc/night_goggles.hpp"
+#include "misc/screen_effects.hpp"
+#include "misc/wireframe.hpp"
+
+using namespace ol;
+
+namespace {
+
+/* --- Camera shake ---------------------------------------------------------------------------- */
+
+int32_t shake;
+int32_t shakeAmount;
+
+constexpr const char *shakeNames[] = {"Desligado", "Mão", "Bêbado", nullptr};
+constexpr uint32_t shakes[] = {0, 0xec6aa82d, 0x38208c89};
+static_assert(count(shakeNames) == count(shakes) + 1, "one name for each shake");
+
+void stopShake() {
+    menu::natives::cameraStopShake.call(1);
+}
+
+/* The game ends it by itself after a while. */
+void keepShaking() {
+    if (!menu::natives::cameraShaking.call<bool>()) {
+        menu::natives::cameraShake.call(shakes[shake], static_cast<float>(shakeAmount) / 10.0F);
+    }
+}
+
+/* --- Screen effects -------------------------------------------------------------------------- */
+
+constexpr uint32_t noEffect = 0;
+
+bool nightVision;
+bool drunk;
+uint32_t chosenEffect;  /* from the list, or none */
+int32_t effectStrength; /* percent */
+
+void showEffect(uint32_t effect) {
+    if (effect == noEffect) {
+        menu::natives::screenEffectClear.call();
+        return;
+    }
+    menu::natives::screenEffect.call(effect);
+    menu::natives::screenEffectStrength.call(static_cast<float>(effectStrength) / 100.0F);
+}
+
+/* The game shows one at a time. */
+uint32_t wantedEffect(const Player &player) {
+    constexpr uint32_t nightVisionEffect = 0x8655eac1;
+    constexpr uint32_t drunkEffect = 0x926b7772;
+    const bool isAiming = aimNightVision && padInput().isHeld(buttons::l2) && !player.vehicle();
+    if (nightVision || nightGoggles || isAiming) {
+        return nightVisionEffect;
+    }
+    return drunk ? drunkEffect : chosenEffect;
+}
+
+void updateEffect(const Player &player) {
+    static uint32_t shown;
+    static int32_t shownStrength;
+    const uint32_t effect = wantedEffect(player);
+    if (effect != shown || (effect != noEffect && effectStrength != shownStrength)) {
+        showEffect(effect);
+        shown = effect;
+        shownStrength = effectStrength;
+    }
+}
+
+EntitySwitch drunkWalk(drunk, [](const Entity &player, bool on) {
+    menu::natives::pedDrunk.call(player, on, on ? 1.0F : 0.0F);
+});
+
+void frame() {
+    constexpr uint32_t shakeFrames = 10;
+    const Player player = Player::current();
+    drunkWalk.update(player);
+    updateEffect(player);
+    if (shake != 0 && frameNumber() % shakeFrames == 0) {
+        keepShaking();
+    }
+}
+
+/* --- The pages ------------------------------------------------------------------------------- */
+
+/* The game skips some of its changes. */
+bool isSwitchedOff(const CatalogEntry &effect) {
+    constexpr uintptr_t flagsField = 0x48;
+    constexpr uint32_t off = 0x40;
+    const PictureChange *const change = findPictureChange(static_cast<uint32_t>(effect.id));
+    return change && (memory::read<uint32_t>(reinterpret_cast<uintptr_t>(change) + flagsField) & off) != 0;
+}
+
+int32_t countWorking(const CatalogGroup &group) {
+    int32_t working = 0;
+    for (const CatalogEntry &effect : group.entries) {
+        working += isSwitchedOff(effect) ? 0 : 1;
+    }
+    return working;
+}
+
+/* All groups, without the effects that can do nothing as long as there is room to leave them out. */
+List<const CatalogGroup> workingEffects() {
+    constexpr int32_t room = 256;
+    static FixedList<CatalogEntry, room> effects;
+    static FixedList<CatalogGroup, Catalog::mostGroups> groups;
+    effects.clear();
+    groups.clear();
+    for (const CatalogGroup &group : screenEffectGroups) {
+        const int32_t working = countWorking(group);
+        if (working == group.entries.size() || effects.size() + working > room) {
+            groups.add(group);
+            continue;
+        }
+        const CatalogEntry *const first = effects.end();
+        for (const CatalogEntry &effect : group.entries) {
+            if (!isSwitchedOff(effect)) {
+                effects.add(effect);
+            }
+        }
+        groups.add({.name = group.name, .icon = group.icon, .entries = {first, working}});
+    }
+    return groups;
+}
+
+extern Page allEffectsPage;
+
+void openEffects(const Page & /*page*/) {
+    static Catalog effects;
+    effects = {
+        .groups = workingEffects(),
+        .choose = [](const CatalogEntry &entry) { chosenEffect = static_cast<uint32_t>(entry.id); },
+        .needs = needs<effectNeeds>,
+    };
+    effects.open(allEffectsPage);
+}
+
+Page allEffectsPage = {.title = "Todos os efeitos de tela", .opened = openEffects};
+
+constexpr IntRange amountRange = {.min = 1, .max = 30, .step = 1, .initial = 10};
+constexpr IntRange strengthRange = {.min = 10, .max = 100, .step = 10, .initial = 100};
+
+constexpr Setting settings[] = {
+    {"shake_amount", shakeAmount, amountRange},
+    {"screen_effect_strength", effectStrength, strengthRange},
+};
+
+constexpr const OffsetId *shakeNeeds =
+    needs<menu::natives::cameraShake, menu::natives::cameraShaking, menu::natives::cameraStopShake>;
+
+constexpr Item viewItems[] = {
+    Submenu("Câmera do jogador", playerCameraPage),
+    Submenu("Câmera", cameraPage),
+    Choice("Tremor da câmera", shake, shakeNames).onChange(stopShake).needs(shakeNeeds),
+    Number("Força do tremor", shakeAmount, amountRange).onChange(stopShake).needs(shakeNeeds).about("Para Tremor da câmera"),
+};
+
+constexpr Item effectItems[] = {
+    Toggle("Visão noturna", nightVision).needs(needs<effectNeeds>),
+    Toggle("Óculos de visão noturna", nightGoggles)
+        .needs(needs<effectNeeds, Clothes::needs>)
+        .about("Seu personagem também usa, e recebe o chapéu ou óculos de volta depois"),
+    Toggle("Só linhas", wireframe).needs(wireframeNeeds).about("Desenha o mundo só com linhas"),
+    Toggle("Modo bêbado", drunk)
+        .needs(needs<effectNeeds, menu::natives::pedDrunk>)
+        .about("Você anda como bêbado, e a imagem mostra isso"),
+    Section("Todos os efeitos de tela"),
+    Submenu("Todos os efeitos de tela", allEffectsPage).about("Todos os efeitos do jogo; só um por vez"),
+    Number("Força", effectStrength, strengthRange, "%")
+        .about("A força do efeito de tela, também para a visão noturna"),
+    Action("Parar efeito de tela", [] { chosenEffect = noEffect; }),
+};
+
+} // namespace
+
+bool aimNightVision;
+
+const Feature viewFeature = {.settings = settings, .frame = frame};
+
+const Page viewPage = {.title = "Visão e câmera", .items = viewItems};
+const Page effectsPage = {.title = "Efeitos de tela", .items = effectItems};
